@@ -51,7 +51,9 @@ Note that screenshot uses mocked data (this feeder doesn't seem to get that cold
   - using encoder to ensure lid opens/closes fully
 - rotate plate
   - using encoder to ensure alignment
-  - warns if the plate doesn't move or stops between sections, which may mean it's jammed
+  - retries once if the plate doesn't start moving
+  - warns if the plate still doesn't move or stops between sections, which may mean it's jammed
+  - "Last Plate Rotation" diagnostic sensor shows how each rotation went (retries, timings, failures), so Home Assistant keeps a history
 - presence sensor
   - daily visits and time at feeder
   - last visit time and duration
