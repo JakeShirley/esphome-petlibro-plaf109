@@ -1,7 +1,7 @@
 name: Validate PR
 
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - edited
@@ -24,8 +24,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # Fork PRs get a read-only token, so they can't post or delete comments
       - name: Comment on invalid PR title
-        if: always() && steps.lint_pr_title.outputs.error_message != null
+        if: always() && steps.lint_pr_title.outputs.error_message != null && github.event.pull_request.head.repo.full_name == github.repository
         uses: marocchino/sticky-pull-request-comment@v3.0.5
         with:
           header: pr-title-lint-error
@@ -39,7 +40,7 @@ jobs:
             ```
 
       - name: Delete resolved title comment
-        if: steps.lint_pr_title.outputs.error_message == null
+        if: steps.lint_pr_title.outputs.error_message == null && github.event.pull_request.head.repo.full_name == github.repository
         uses: marocchino/sticky-pull-request-comment@v3.0.5
         with:
           header: pr-title-lint-error
@@ -53,10 +54,8 @@ jobs:
         config:
           - plaf109/config.yaml
     steps:
-      - name: Checkout PR head
+      - name: Checkout PR
         uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
 
       - name: Write dummy secrets.yaml
         run: |
@@ -83,10 +82,8 @@ jobs:
   lint-yaml:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout PR head
+      - name: Checkout PR
         uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
 
       - name: Get changed YAML files
         id: changed-yaml
