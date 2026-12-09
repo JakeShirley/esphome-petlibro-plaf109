@@ -44,12 +44,16 @@ Note that screenshot uses mocked data (this feeder doesn't seem to get that cold
     - also warns when a meal is skipped because the previous one is still in progress
     - reason is shown in the dashboard and in a "Missed Meal Reason" sensor
     - warning survives reboots, is cleared when the next schedule cycle starts (midnight, for a daily schedule), by a successful manual feed, or with the clear button
+    - a failed plate rotation also raises this warning, which a manual feed doesn't clear since the plate position is unknown
   - next meal sensor
 - open/close lid
   - will only close when pet is not present
   - using encoder to ensure lid opens/closes fully
 - rotate plate
   - using encoder to ensure alignment
+  - retries once if the plate doesn't start moving
+  - warns if the plate still doesn't move or stops between sections, which may mean it's jammed
+  - "Last Plate Rotation" diagnostic sensor shows how each rotation went (retries, timings, failures), so Home Assistant keeps a history
 - presence sensor
   - daily visits and time at feeder
   - last visit time and duration

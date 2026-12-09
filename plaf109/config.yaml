@@ -9,6 +9,7 @@ substitutions:
   cooling_min_target_f: "53"  # colder targets are rejected, the TEC can't sustain them
   cooling_warning_hours: "6"  # flag a problem if cooling runs this long without reaching target
   battery_present_voltage: "2.0"
+  plate_grating_debounce: 50ms  # ignores flicker that could end a plate rotation early
 
 esphome:
   name: ${name}
@@ -140,6 +141,17 @@ globals:
     type: std::string
     restore_value: yes
     max_restore_data_length: 60
+  - id: plate_rotation_failed  # missed_meal_reason is a plate rotation failure, which only a cycle reset or the clear button clears
+    type: bool
+    restore_value: yes
+    initial_value: 'false'
+  - id: plate_motor_start  # millis() when plate_rotate last started the motor
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: plate_rotation_notes  # what happened so far in plate_rotate, for the Last Plate Rotation sensor
+    type: std::string
+    restore_value: no
   - id: feeding_start_time  # when the pet arrived, or when the meal was served with no arrival timeout
     type: uint32_t
     restore_value: no
@@ -181,6 +193,7 @@ time:
               id(total_visit_seconds) = 0;
               if (id(schedule_cycle_starts_today)) {
                 id(missed_meal_reason) = "";  // plate is refilled between cycles
+                id(plate_rotation_failed) = false;
               }
               id(last_visit_duration).publish_state(0);
           - component.update: pet_visit_count
@@ -283,16 +296,68 @@ script:
     then:
       - switch.turn_on: plate_grating_sensor_power
       - delay: 300ms  # observed flaky plate rotation that may be caused by grating power-up
+      - lambda: |-
+          id(plate_rotation_notes) = id(plate_grating_raw).state ? "" : "started between sections, ";
+          id(plate_motor_start) = millis();
       - switch.turn_on: plate_p0_5
       - switch.turn_on: plate_p0_6
-      - wait_until:
+      - wait_until:  # leave the current section
           condition:
             binary_sensor.is_off: plate_grating_raw
           timeout: 3400ms
-      - wait_until:
-          condition:
+      - if:  # wait_until doesn't report a timeout, so check the grating and retry once if the plate didn't move
+          condition: &plate-in-section
             binary_sensor.is_on: plate_grating_raw
-          timeout: 3400ms
+          then:
+            - logger.log:
+                format: "plate did not leave its section, retrying"
+                level: WARN
+                tag: plate
+            - switch.turn_off: plate_p0_6
+            - delay: 500ms
+            - lambda: |-
+                id(plate_rotation_notes) += "retried, ";
+                id(plate_motor_start) = millis();
+            - switch.turn_on: plate_p0_6
+            - wait_until:
+                condition:
+                  binary_sensor.is_off: plate_grating_raw
+                timeout: 3400ms
+      - if:
+          condition: *plate-in-section
+          then:
+            - logger.log:
+                format: "plate did not leave its section, it may be jammed"
+                level: ERROR
+                tag: plate
+            - lambda: |-
+                id(last_plate_rotation).publish_state("Failed: " + id(plate_rotation_notes) + "did not leave its section");
+                id(missed_meal_reason) = "Plate did not rotate, check it for a jam";
+                id(plate_rotation_failed) = true;
+            - *apply-status-led
+          else:
+            - lambda: id(plate_rotation_notes) += str_sprintf("left after %.2f s, ", (millis() - id(plate_motor_start)) / 1000.0f);
+            - wait_until:  # reach the next section
+                condition:
+                  binary_sensor.is_on: plate_grating_raw
+                timeout: 3400ms
+            - if:
+                condition:
+                  binary_sensor.is_off: plate_grating_raw
+                then:
+                  - logger.log:
+                      format: "plate stopped between sections, it may be jammed"
+                      level: ERROR
+                      tag: plate
+                  - lambda: |-
+                      id(last_plate_rotation).publish_state("Failed: " + id(plate_rotation_notes) + "did not reach the next section");
+                      id(missed_meal_reason) = "Plate stopped between sections, check it for a jam";
+                      id(plate_rotation_failed) = true;
+                  - *apply-status-led
+                else:
+                  - lambda: |-
+                      id(last_plate_rotation).publish_state(
+                          "OK: " + id(plate_rotation_notes) + str_sprintf("arrived after %.2f s", (millis() - id(plate_motor_start)) / 1000.0f));
       - switch.turn_off: plate_p0_6
       - switch.turn_off: plate_grating_sensor_power
   - id: chime_play
@@ -407,10 +472,11 @@ script:
                 then:
                   - script.execute: door_toggle
             - script.wait: door_toggle
-            - button.press: rotate_plate  # rotate only after feeding
-            - if:  # a manual feed catches the plate back up
+            - script.execute: plate_rotate  # rotate only after feeding
+            - script.wait: plate_rotate
+            - if:  # a manual feed catches the plate back up, but a failed rotation leaves the plate position unknown
                 condition:
-                  lambda: return manual && !id(missed_meal_reason).empty();
+                  lambda: return manual && !id(missed_meal_reason).empty() && !id(plate_rotation_failed);
                 then:
                   - logger.log:
                       format: "manual feed caught the plate up, clearing missed meal warning"
@@ -427,7 +493,8 @@ script:
                       level: WARN
                       tag: feeding
                   - lambda: |-
-                      id(missed_meal_reason) = str_sprintf("Lid manually closed before pet arrived for %s feed", manual ? "manual" : "scheduled");
+                      if (!id(plate_rotation_failed))  // keep showing the rotation failure, it needs attention first
+                        id(missed_meal_reason) = str_sprintf("Lid manually closed before pet arrived for %s feed", manual ? "manual" : "scheduled");
                 else:
                   - logger.log:
                       format: "pet did not come for meal in %.0f minute window, so plate was not rotated"
@@ -435,7 +502,8 @@ script:
                       level: WARN
                       tag: feeding
                   - lambda: |-
-                      id(missed_meal_reason) = str_sprintf("%s timed out before pet arrived", manual ? "Manual feed" : "Scheduled meal");
+                      if (!id(plate_rotation_failed))  // keep showing the rotation failure, it needs attention first
+                        id(missed_meal_reason) = str_sprintf("%s timed out before pet arrived", manual ? "Manual feed" : "Scheduled meal");
             - *apply-status-led
       - *close-lid
   - id: scheduled_meal
@@ -459,7 +527,9 @@ script:
                             format: "previous meal still in progress, so this meal was skipped"
                             level: WARN
                             tag: feeding
-                        - lambda: id(missed_meal_reason) = "Scheduled meal skipped, previous meal was in progress";
+                        - lambda: |-
+                            if (!id(plate_rotation_failed))  // keep showing the rotation failure, it needs attention first
+                              id(missed_meal_reason) = "Scheduled meal skipped, previous meal was in progress";
                         - *apply-status-led
                       else:
                         - script.execute:
@@ -1073,6 +1143,8 @@ binary_sensor:
         input: true
         pullup: true
       inverted: true
+    filters:
+      - delayed_on_off: ${plate_grating_debounce}
     on_press:
       - logger.log:
           format: "plate_grating_raw: ON"
@@ -1139,6 +1211,14 @@ text_sensor:
     device_class: timestamp
     web_server:
       sorting_group_id: feed
+    update_interval: never
+  - platform: template
+    name: "Last Plate Rotation"
+    id: last_plate_rotation  # published by plate_rotate
+    icon: "mdi:rotate-right-variant"
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: core
     update_interval: never
   - platform: template
     id: hardware_version
@@ -1218,7 +1298,9 @@ button:
       sorting_group_id: feed
     on_press:
       then:
-        - lambda: id(missed_meal_reason) = "";
+        - lambda: |-
+            id(missed_meal_reason) = "";
+            id(plate_rotation_failed) = false;
         - *apply-status-led
 
 datetime:
